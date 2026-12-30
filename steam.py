@@ -1,17 +1,11 @@
 import asyncio
-import json
+from heapq import nlargest
 from typing import Any, Dict
 
 import aiohttp
-from async_lru import alru_cache
 
 from tools import humanize_timestamp, plural_ru
 
-with open("configs/secrets.json", encoding="utf-8") as f:
-    SECRETS = json.load(f)
-
-STEAM_KEY = SECRETS["steam"]
-STEAM_ID = SECRETS["steam_id"]
 STEAM_API = "https://api.steampowered.com"
 
 
@@ -19,7 +13,6 @@ async def steam_get(
     session: aiohttp.ClientSession, interface: str, method: str, version: str = "v1", **params: Any
 ) -> Dict[str, Any]:
     url = f"{STEAM_API}/{interface}/{method}/{version}"
-    params["key"] = STEAM_KEY
     async with session.get(url, params=params) as resp:
         resp.raise_for_status()
         return dict(await resp.json())
@@ -46,18 +39,18 @@ def humanize_playtime(ts: int) -> str:
     return "UNKNOWN ERROR HP"
 
 
-@alru_cache(ttl=240)
-async def get_user_data() -> dict[str, dict]:
-    async with aiohttp.ClientSession() as session:
+async def get_user_data(api_key: str, steam_id: str) -> Dict[str, Any]:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
         # Получаем пользователя, бейджи и игры
         user, badges, games = await asyncio.gather(
-            steam_get(session, "ISteamUser", "GetPlayerSummaries", steamids=STEAM_ID),
-            steam_get(session, "IPlayerService", "GetBadges", steamid=STEAM_ID),
+            steam_get(session, "ISteamUser", "GetPlayerSummaries", steamids=steam_id, key=api_key),
+            steam_get(session, "IPlayerService", "GetBadges", steamid=steam_id, key=api_key),
             steam_get(
                 session,
                 "IPlayerService",
                 "GetOwnedGames",
-                steamid=STEAM_ID,
+                steamid=steam_id,
+                key=api_key,
                 include_appinfo=1,
                 include_played_free_games=1,
             ),
@@ -97,8 +90,7 @@ async def get_user_data() -> dict[str, dict]:
             1,
         )
 
-        # Сортируем игры по playtime_forever и берём первые 30
-        top_games = sorted(games, key=lambda x: x.get("playtime_forever", 0), reverse=True)[:20]
+        top_games = nlargest(20, games, key=lambda game: game.get("playtime_forever", 0))
 
         for g in top_games:
             g["vlogo"] = (

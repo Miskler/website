@@ -1,7 +1,9 @@
 """Keep application log records correlated with the current OpenTelemetry span."""
+
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 _installed = False
 
@@ -28,15 +30,15 @@ def install_trace_log_context() -> None:
 
     previous_factory = logging.getLogRecordFactory()
 
-    def factory(*args, **kwargs):
+    def factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
         record = previous_factory(*args, **kwargs)
         context = trace.get_current_span().get_span_context()
         if context.is_valid:
-            record.ow_trace_id = f"{context.trace_id:032x}"
-            record.ow_span_id = f"{context.span_id:016x}"
+            record.__dict__["ow_trace_id"] = f"{context.trace_id:032x}"
+            record.__dict__["ow_span_id"] = f"{context.span_id:016x}"
         else:
-            record.ow_trace_id = ""
-            record.ow_span_id = ""
+            record.__dict__["ow_trace_id"] = ""
+            record.__dict__["ow_span_id"] = ""
         return record
 
     logging.setLogRecordFactory(factory)

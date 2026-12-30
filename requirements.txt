@@ -1,8 +1,8 @@
-flask[async]
+flask
 flask_minify
-pillow
+imagesize>=2,<3
 aiohttp
-async_lru
+cachetools>=6.2,<9
 markdown
 beautifulsoup4
 gunicorn

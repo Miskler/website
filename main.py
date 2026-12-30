@@ -1,84 +1,72 @@
+import asyncio
 import json
 import os
-import asyncio
-from datetime import datetime, date
+from datetime import date
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Union
+from typing import Any
 
+from cachetools.func import ttl_cache
 from flask import Flask, Response, abort, render_template, request, send_from_directory
-from flask_minify import Minify
-from PIL import Image
+from flask_minify import Minify  # type: ignore[import-untyped]
 
 from github import fetch_github_data
-from openworkshop import fetch_openworkshop_mods, fetch_openworkshop_stats
-from pswp import render_pswp_description, wrap_audio, wrap_images, wrap_video
+from image_sizes import avatar_size
+from openworkshop import load_openworkshop
+from pswp import render_pswp_description, wrap_media
 from steam import get_user_data
-from tools import render_md, plural_ru
 from telemetry import setup_telemetry
+from tools import plural_ru, render_md
 
 app = Flask(__name__)
 setup_telemetry(app)
-
-# Или с дополнительными настройками:
 Minify(
     app=app,
-    html=True,        # минификация HTML
-    js=True,          # минификация inline JS
-    cssless=True,     # минификация inline CSS
-    caching_limit=200,
-    static=True,      # минификация статических файлов (ограниченно)
-    bypass=[],        # список endpoint’ов, которые не минифицировать
+    html=True,
+    js=True,
+    cssless=True,
+    caching_limit=8,
+    static=True,
+    bypass_caching=["^get_cv_ok$"],
 )
 
+ROOT = Path(app.root_path)
+CONFIG = ROOT / "configs"
+PAPERS = ROOT / "static" / "papers"
+TIMELINE = CONFIG / "timeline.json"
 
-with open("configs/secrets.json", encoding="utf-8") as f:
-    SECRETS: Dict[str, Any] = json.load(f)
+
+@lru_cache(maxsize=1)
+def secrets() -> dict[str, Any]:
+    with (CONFIG / "secrets.json").open(encoding="utf-8") as file:
+        data: dict[str, Any] = json.load(file)
+        return data
+
+
+@lru_cache(maxsize=1)
+def _panel(today: date, modified_ns: int) -> dict[str, Any]:
+    info: dict[str, Any] = json.loads((CONFIG / "info_panel.json").read_text(encoding="utf-8"))
+    birth = date.fromisoformat(info["age"])
+    age = today.year - birth.year - ((today.month, today.day) < (birth.month, birth.day))
+    info["age"] = plural_ru(age, "год", "года", "лет")
+    avatar = info["avatar"]
+    for item in (avatar, *avatar["extra"]):
+        item["size"] = avatar_size(ROOT / "static" / item["url"])
+    return info
+
+
+@lru_cache(maxsize=1)
+def _navigation(modified_ns: int) -> Any:
+    return json.loads((CONFIG / "navigation.json").read_text(encoding="utf-8"))
 
 
 @app.context_processor
-def inject_config() -> Dict[str, Any]:
-    with open("configs/info_panel.json", encoding="utf-8") as f:
-        info_bar: Dict[str, Any] = json.load(f)
-    with open("configs/navigation.json", encoding="utf-8") as f:
-        navigation: Dict[str, Any] = json.load(f)
-
-    def get_size(path: str, static_root: Path = Path("static")) -> List[int]:
-        path = os.path.join(static_root, path)
-        if not os.path.isfile(path):
-            return [200, 200]
-
-        with Image.open(path) as im:
-            w, h = im.size
-
-        min_size = 200
-        if w < min_size or h < min_size:
-            scale = max(min_size / w, min_size / h)
-            w = int(round(w * scale))
-            h = int(round(h * scale))
-
-        return [w, h]
-
-
-    birth = datetime.strptime(info_bar["age"], "%Y-%m-%d").date()
-    today = date.today()
-    age = today.year - birth.year - ((today.month, today.day) < (birth.month, birth.day))
-
-    info_bar["age"] = plural_ru(age, "год", "года", "лет")
-
-    info_bar["avatar"]["size"] = get_size(info_bar["avatar"]["url"])
-    for i in info_bar["avatar"]["extra"]:
-        i["size"] = get_size(i["url"])
-
+def inject_config() -> dict[str, Any]:
     return {
-        "info_panel": info_bar,
-        "navigation": navigation,
+        "info_panel": _panel(date.today(), (CONFIG / "info_panel.json").stat().st_mtime_ns),
+        "navigation": _navigation((CONFIG / "navigation.json").stat().st_mtime_ns),
         "rybbit_site_id": os.environ.get("RYBBIT_SITE_ID", ""),
     }
-
-
-# ------------------------
-# Routes
-# ------------------------
 
 
 @app.route("/healthz")
@@ -86,9 +74,17 @@ def healthz() -> Response:
     return Response("ok\n", mimetype="text/plain")
 
 
+# WSGI requests do not share an asyncio loop. Cache the completed public data
+# outside the loop and coalesce concurrent misses for each profile.
+@ttl_cache(maxsize=1, ttl=240)
+def _steam_data() -> dict[str, Any]:
+    config = secrets()
+    return asyncio.run(get_user_data(config["steam"], config["steam_id"]))
+
+
 @app.route("/cards/steam")
-async def steam() -> str:
-    steam_data = await get_user_data()
+def steam() -> str:
+    steam_data = _steam_data()
 
     return render_template(
         "cards/steam.html",
@@ -98,9 +94,15 @@ async def steam() -> str:
     )
 
 
+@ttl_cache(maxsize=1, ttl=240)
+def _github_data() -> dict[str, Any]:
+    config = secrets()
+    return asyncio.run(fetch_github_data(config["github"], config["github_id"]))
+
+
 @app.route("/cards/github")
-async def github() -> str:
-    result = await fetch_github_data(SECRETS["github"], SECRETS["github_id"])
+def github() -> str:
+    result = _github_data()
 
     return render_template(
         "cards/github.html",
@@ -110,9 +112,10 @@ async def github() -> str:
         repositories=result["repositories"],
     )
 
+
 @app.route("/cards/openworkshop")
-async def openworkshop() -> str:
-    ow_stats, ow_mods = await asyncio.gather(fetch_openworkshop_stats(), fetch_openworkshop_mods())
+def openworkshop() -> str:
+    ow_stats, ow_mods = load_openworkshop()
 
     return render_template(
         "cards/openworkshop.html",
@@ -122,64 +125,63 @@ async def openworkshop() -> str:
 
 
 @app.route("/")
-async def home() -> str:
+def home() -> str:
     return render_template("index.html")
 
 
 @app.route("/get/cv")
-async def get_cv() -> str:
+def get_cv() -> str:
     return render_template("get_cv.html")
 
 
 @app.route("/get/cv/ok")
-async def get_cv_ok() -> Union[str, Tuple[Response, int]]:
+def get_cv_ok() -> str:
     password = request.args.get("psw")
 
-    if str(password) == str(SECRETS["password_cv"]):
+    if password and password == str(secrets()["password_cv"]):
         return render_template("cv.txt")
     else:
         abort(403, description="Неверный пароль")
 
 
+@lru_cache(maxsize=1)
+def _experience(today: date, modified_ns: int) -> list[dict[str, Any]]:
+    exp: list[dict[str, Any]] = json.loads(TIMELINE.read_text(encoding="utf-8"))
+    for entry in exp:
+        if isinstance(entry.get("description"), list):
+            entry["description"] = render_md(render_pswp_description(entry["description"]))
+
+        timeline = entry["timeline"]
+        if "point" not in timeline and timeline["to"].upper() == "NOW":
+            timeline["to"] = today.strftime("%d.%m.%Y")
+            timeline["now"] = True
+    return exp
+
+
 @app.route("/experience")
-async def experience() -> str:
-    with open("configs/timeline.json", encoding="utf-8") as f:
-        exp: List[Dict[str, Any]] = json.load(f)
-
-    today = datetime.today().strftime("%d.%m.%Y")
-
-    for e in exp:
-        if isinstance(e.get("description"), list):
-            e["description"] = render_md(render_pswp_description(e["description"]))
-
-        if "point" not in e["timeline"] and e["timeline"]["to"].upper() == "NOW":
-            e["timeline"]["to"] = today
-            e["timeline"]["now"] = True
-
+def experience() -> str:
+    exp = _experience(date.today(), TIMELINE.stat().st_mtime_ns)
     return render_template("experience.html", experience=exp, experience_per_day="0.65")
 
+
+@lru_cache(maxsize=16)
+def _paper(path: Path, modified_ns: int) -> str:
+    return wrap_media(render_md(path.read_text(encoding="utf-8")))
+
+
 @app.route("/papers/<path:slug>")
-async def papers(slug: str) -> str:
-    base_dir = os.path.join(app.root_path, "static", "papers")
-    md_path = os.path.join(base_dir, slug, "paper.md")
-
-    if not os.path.abspath(md_path).startswith(os.path.abspath(base_dir)):
-        abort(404, description="Directory traversal атака")
-
-    if not os.path.isfile(md_path):
+def papers(slug: str) -> str:
+    path = (PAPERS / slug / "paper.md").resolve()
+    if not path.is_relative_to(PAPERS) or not path.is_file():
         abort(404, description="Статья не найдена")
-
-    with open(md_path, encoding="utf-8") as f:
-        md = f.read()
-
-    html = wrap_video(wrap_audio(wrap_images(render_md(md))))
-
+    html = _paper(path, path.stat().st_mtime_ns)
     return render_template("paper.html", pape=html, page_type="paper", paper_slug=slug)
 
 
 @app.route("/robots.txt")
-def robots():
-    return send_from_directory(app.static_folder, "robots.txt")
+def robots() -> Response:
+    return send_from_directory(ROOT / "static", "robots.txt")
+
 
 # ------------------------
 # Errors
@@ -187,7 +189,7 @@ def robots():
 
 
 @app.errorhandler(404)
-async def error_404(e: Any) -> Tuple[str, int]:
+def error_404(e: Any) -> tuple[str, int]:
     return (
         render_template(
             "error.html",
@@ -201,7 +203,7 @@ async def error_404(e: Any) -> Tuple[str, int]:
 
 
 @app.errorhandler(403)
-async def error_403(e: Any) -> Tuple[str, int]:
+def error_403(e: Any) -> tuple[str, int]:
     return (
         render_template(
             "error.html",
@@ -214,7 +216,7 @@ async def error_403(e: Any) -> Tuple[str, int]:
 
 
 @app.errorhandler(500)
-async def error_500(e: Any) -> Tuple[str, int]:
+def error_500(e: Any) -> tuple[str, int]:
     return (
         render_template(
             "error.html",

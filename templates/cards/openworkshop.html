@@ -13,13 +13,16 @@
                 <div class="brandTop">
                     <h1>OpenWorkshop</h1>
                 </div>
+                {% if ow and ow_mods %}
                 <div class="brandStatus">
                     <span class="dot"></span>
                     <span>online</span>
                 </div>
+                {% endif %}
             </div>
         </a>
 
+        {% if ow %}
         <div class="stats">
             <article class="statCard">
                 <span class="statValue">{{ ow.mods_count_word }}</span>
@@ -42,12 +45,17 @@
             </article>
         </div>
 
+        {% else %}
+        <div class="apiError">Статистика временно недоступна.</div>
+        {% endif %}
+
         <section class="modsSection">
             <div class="modsTop">
                 <h2>Топ модов по загрузкам</h2>
-                <span>{{ ow_mods.mods_total_word }}</span>
+                {% if ow_mods %}<span>{{ ow_mods.mods_total_word }}</span>{% endif %}
             </div>
 
+            {% if ow_mods %}
             <div class="modsList">
                 {% for mod in ow_mods.mods %}
                 <a class="modCard" href="https://openworkshop.miskler.ru/mod/{{ mod.id }}" target="_top" rel="noopener noreferrer">
@@ -58,26 +66,19 @@
                     <div class="modMeta">
                         <span>{{ mod.size_word }}</span>
                         <span>{{ mod.downloads_word }}</span>
-                        <span>{{ mod.visibility_label }}</span>
+                        <span>Публичный</span>
                     </div>
                     <div class="modDates">
-                        <span>{{ mod.game_id_word }}</span>
-                        <span>{{ mod.condition_label }}</span>
-                        <span>{{ mod.adult_label }}</span>
+                        <span>{{ mod.game }}</span>
+                        <span>Опубликован</span>
+                        <span>Без 18+</span>
                     </div>
                 </a>
                 {% endfor %}
             </div>
 
-            {% if ow_mods.api_error %}
-            <div class="apiError" title="{{ ow_mods.api_error }}">
-                API модов временно недоступно, список может быть пустым.
-            </div>
-            {% endif %}
-            {% if ow.api_error %}
-            <div class="apiError" title="{{ ow.api_error }}">
-                API статистики временно недоступно.
-            </div>
+            {% else %}
+            <div class="apiError">Список модов временно недоступен.</div>
             {% endif %}
         </section>
     </body>

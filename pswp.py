@@ -1,14 +1,14 @@
-import os
 from pathlib import Path
 from typing import List, Union
 from urllib.parse import unquote, urlparse
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from flask import url_for
 from markupsafe import Markup, escape
-from PIL import Image
 
-STATIC_ROOT = Path("static/timeline/res")
+from image_sizes import image_size
+
+STATIC_ROOT = Path(__file__).resolve().parent / "static"
 AUDIO_MIME_TYPES = {
     ".aac": "audio/aac",
     ".flac": "audio/flac",
@@ -40,7 +40,7 @@ def _video_label(href: str) -> str:
     return _media_label(href, "Видеозапись")
 
 
-def _audio_player(soup: BeautifulSoup, href: str, label: str):
+def _audio_player(soup: BeautifulSoup, href: str, label: str) -> Tag:
     parsed = urlparse(href)
     mime_type = AUDIO_MIME_TYPES.get(Path(parsed.path).suffix.lower(), "audio/*")
 
@@ -56,9 +56,7 @@ def _audio_player(soup: BeautifulSoup, href: str, label: str):
     return wrapper
 
 
-def wrap_audio(html: str) -> str:
-    soup = BeautifulSoup(html, "html.parser")
-
+def _wrap_audio(soup: BeautifulSoup) -> None:
     # Keep support for hand-written audio tags, while adding a visible caption.
     for audio in soup.find_all("audio"):
         if audio.find_parent(class_="audio-player"):
@@ -81,8 +79,9 @@ def wrap_audio(html: str) -> str:
 
         caption = soup.new_tag("span", attrs={"class": "audio-player__label"})
         caption.string = label
-        audio.wrap(soup.new_tag("span", attrs={"class": "audio-player", "role": "group"}))
-        audio.parent.insert(0, caption)
+        wrapper = soup.new_tag("span", attrs={"class": "audio-player", "role": "group"})
+        audio.wrap(wrapper)
+        wrapper.insert(0, caption)
         audio["aria-label"] = label
 
     # Turn Markdown links to audio files into the same player component.
@@ -98,10 +97,8 @@ def wrap_audio(html: str) -> str:
         label = " ".join(link.stripped_strings).strip() or _audio_label(href)
         link.replace_with(_audio_player(soup, href, label))
 
-    return str(soup)
 
-
-def _video_player(soup: BeautifulSoup, href: str, label: str):
+def _video_player(soup: BeautifulSoup, href: str, label: str) -> Tag:
     parsed = urlparse(href)
     mime_type = VIDEO_MIME_TYPES.get(Path(parsed.path).suffix.lower(), "video/*")
 
@@ -125,9 +122,7 @@ def _video_player(soup: BeautifulSoup, href: str, label: str):
     return wrapper
 
 
-def wrap_video(html: str) -> str:
-    soup = BeautifulSoup(html, "html.parser")
-
+def _wrap_video(soup: BeautifulSoup) -> None:
     # Keep support for hand-written video tags, while adding a visible caption.
     for video in soup.find_all("video"):
         if video.find_parent(class_="video-player"):
@@ -156,7 +151,7 @@ def wrap_video(html: str) -> str:
         video.wrap(wrapper)
         caption = soup.new_tag("figcaption", attrs={"class": "video-player__label"})
         caption.string = label
-        video.parent.append(caption)
+        wrapper.append(caption)
 
     # Turn Markdown links to video files into an inline preview player.
     for link in list(soup.find_all("a", href=True)):
@@ -171,12 +166,8 @@ def wrap_video(html: str) -> str:
         label = " ".join(link.stripped_strings).strip() or _video_label(href)
         link.replace_with(_video_player(soup, href, label))
 
-    return str(soup)
 
-
-def wrap_images(html: str, static_root: str = "") -> str:
-    soup = BeautifulSoup(html, "html.parser")
-
+def _wrap_images(soup: BeautifulSoup) -> None:
     for p in soup.find_all("p"):
         imgs = p.find_all("img", recursive=False)
         if not imgs:
@@ -187,23 +178,18 @@ def wrap_images(html: str, static_root: str = "") -> str:
             if not src:
                 continue
 
-            # Приводим src к строке, если это необходимо
             src_str = str(src)
             parsed = urlparse(src_str)
-            if parsed.scheme in ("http", "https"):
+            if parsed.scheme or parsed.netloc:
                 continue
 
-            file_path = os.path.join(static_root, src_str.lstrip("/"))
-            if not os.path.isfile(file_path):
+            path = Path(unquote(parsed.path).lstrip("/"))
+            if not path.parts or path.parts[0] != "static" or ".." in path.parts:
                 continue
-
-            try:
-                with Image.open(file_path) as im:
-                    w, h = im.size
-            except Exception:
+            size = image_size(STATIC_ROOT.joinpath(*path.parts[1:]))
+            if size is None:
                 continue
-
-            # Явно указываем типы атрибутов
+            w, h = size
             a = soup.new_tag(
                 "a",
                 href=src_str,
@@ -215,20 +201,16 @@ def wrap_images(html: str, static_root: str = "") -> str:
 
             img.wrap(a)
 
-        # Правильная обработка классов
-        current_classes = p.get("class")
-        if current_classes is None:
-            p["class"] = "pswp-gallery"
-        else:
-            # Преобразуем в строку, если это AttributeValueList
-            if not isinstance(current_classes, str):
-                current_classes = " ".join(str(c) for c in current_classes)
+        classes = p.get_attribute_list("class") if p.has_attr("class") else []
+        if "pswp-gallery" not in classes:
+            p["class"] = " ".join([*classes, "pswp-gallery"])
 
-            classes = current_classes.split()
-            if "pswp-gallery" not in classes:
-                classes.append("pswp-gallery")
-                p["class"] = " ".join(classes)
 
+def wrap_media(html: str) -> str:
+    soup = BeautifulSoup(html, "html.parser")
+    _wrap_images(soup)
+    _wrap_audio(soup)
+    _wrap_video(soup)
     return str(soup)
 
 
@@ -244,14 +226,11 @@ def render_pswp_description(desc: List[Union[str, List[str]]]) -> Markup:
 
         # ["text", "path"]
         text, rel_path = item
-        img_path = STATIC_ROOT / rel_path
-
-        if not img_path.exists():
+        size = image_size(STATIC_ROOT / "timeline/res" / rel_path)
+        if size is None:
             parts.append(str(escape(text)))
             continue
-
-        with Image.open(img_path) as img:
-            w, h = img.size
+        w, h = size
 
         url = url_for("static", filename=f"timeline/res/{rel_path}")
 

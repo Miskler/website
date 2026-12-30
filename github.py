@@ -4,7 +4,6 @@ from datetime import datetime
 from typing import Any, Dict, Optional
 
 import aiohttp
-from async_lru import alru_cache
 
 from tools import humanize_timestamp, plural_ru
 
@@ -26,14 +25,13 @@ async def github_graphql_query(
         return data
 
 
-@alru_cache(ttl=240)
 async def fetch_github_data(token: str, username: str) -> dict:
     """
     Единая асинхронная функция,
     которая собирает все требуемые данные о GitHub-профиле
     и возвращает их в виде словаря (готового к сериализации в JSON).
     """
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
         # 1. Организации
         orgs_task = asyncio.create_task(
             github_graphql_query(
@@ -156,22 +154,21 @@ async def fetch_github_data(token: str, username: str) -> dict:
             orgs_task, personal_task, collab_task, profile_task
         )
 
-    # Организации
-    org_nodes = org_data["data"]["viewer"]["organizations"]["nodes"]
-    organizations = []
-    org_logins = [org["login"] for org in org_nodes]
-    for org in org_nodes:
-        organizations.append(
-            {
-                "login": org["login"],
-                "name": org.get("name") or None,
-                "description": org.get("description") or None,
-                "avatar_url": org.get("avatarUrl") or None,
-            }
-        )
+        # Организации
+        org_nodes = org_data["data"]["viewer"]["organizations"]["nodes"]
+        organizations = []
+        org_logins = [org["login"] for org in org_nodes]
+        for org in org_nodes:
+            organizations.append(
+                {
+                    "login": org["login"],
+                    "name": org.get("name") or None,
+                    "description": org.get("description") or None,
+                    "avatar_url": org.get("avatarUrl") or None,
+                }
+            )
 
-    # Репозитории из организаций (параллельно)
-    async with aiohttp.ClientSession() as session:
+        # Репозитории из организаций (параллельно)
         org_repo_tasks = []
         for org_login in org_logins:
             query = f"""
@@ -273,7 +270,7 @@ async def fetch_github_data(token: str, username: str) -> dict:
 
     if monthly_totals:
         max_total = max(monthly_totals.values())
-        percent_step = 100 / max_total
+        percent_step = 100 / max_total if max_total else 0
 
         for month_key, total in monthly_totals.items():
             monthly_contributions[month_key] = (total, percent_step * total)
